@@ -34,6 +34,7 @@ __export(index_exports, {
   HttpClient: () => HttpClient,
   NotFoundError: () => NotFoundError,
   NotificationsResource: () => NotificationsResource,
+  PaginationLimitError: () => PaginationLimitError,
   ProfileResource: () => ProfileResource,
   RateLimitError: () => RateLimitError,
   RecordingsResource: () => RecordingsResource,
@@ -60,8 +61,13 @@ var DubberError = class extends Error {
     this.response = response;
     Object.setPrototypeOf(this, new.target.prototype);
   }
-  statusCode;
-  response;
+};
+var PaginationLimitError = class extends DubberError {
+  constructor(message, partial, reason) {
+    super(message, 0, void 0);
+    this.partial = partial;
+    this.reason = reason;
+  }
 };
 var AuthenticationError = class extends DubberError {
 };
@@ -121,7 +127,6 @@ var TokenCache = class {
   constructor(maxEntries = 500) {
     this.maxEntries = maxEntries;
   }
-  maxEntries;
   entries = /* @__PURE__ */ new Map();
   get(key) {
     return this.entries.get(key);
@@ -153,7 +158,6 @@ var DubberTokenProvider = class {
       [opts.baseUrl, opts.clientId, opts.clientSecret, opts.authId, opts.authToken].join("\n")
     ).digest("hex");
   }
-  opts;
   key;
   async headers() {
     const token = await this.getToken();
@@ -327,7 +331,6 @@ var AccountsResource = class {
   constructor(http) {
     this.http = http;
   }
-  http;
   /** The Group Methods docs list account creation as `POST /accounts` (unscoped by group in the path). */
   async create(data) {
     return this.http.request("/accounts", { method: "POST", body: data });
@@ -357,14 +360,90 @@ function unwrapList(body, ...wrapperKeys) {
 }
 
 // src/resources/dub-points.ts
+var MAX_COUNT = 100;
+var MAX_PAGES = 50;
 var DubPointsResource = class {
   constructor(http) {
     this.http = http;
   }
-  http;
-  async list(accountId) {
-    const body = await this.http.request(`/accounts/${encodeURIComponent(accountId)}/dub_points`);
+  /**
+   * Fetch one page of dub points for an account, optionally filtered by `user` (Dubber user id).
+   * `count` is 1..100 (Dubber default 20); `page` is a non-negative integer with an undocumented base.
+   * Throws ValidationError for invalid count/page before any request.
+   * Use listAll or listAllWithStatus to fetch every page.
+   */
+  async list(accountId, params) {
+    if (params?.count !== void 0 && (!Number.isInteger(params.count) || params.count < 1 || params.count > MAX_COUNT)) {
+      throw new ValidationError(`count must be an integer between 1 and ${MAX_COUNT}`, 0, void 0);
+    }
+    if (params?.page !== void 0 && (!Number.isInteger(params.page) || params.page < 0)) {
+      throw new ValidationError("page must be a non-negative integer", 0, void 0);
+    }
+    const body = await this.http.request(`/accounts/${encodeURIComponent(accountId)}/dub_points`, {
+      params: params && { user: params.user, count: params.count, page: params.page }
+    });
     return unwrapList(body, "dub_points", "data");
+  }
+  /**
+   * Fetch every dub point (optionally for one user), count=100 per request.
+   *
+   * UNCERTAINTY: Dubber documents a `page` param for this endpoint but not
+   * whether it is 0- or 1-based. So the first request omits `page` (Dubber's
+   * default first page), then we request page=1, 2, 3, ...: if pages are
+   * 1-based, page=1 repeats the first page (all ids already seen, skipped by
+   * dedupe); if 0-based, page=1 is the genuine second page. Either way page=2
+   * onward is correct. Stops on a short/empty page, or a page past page=1
+   * yielding no new ids (guards against a server ignoring `page`), with a hard
+   * cap of {@link MAX_PAGES} requests. Results are deduped by id.
+   * By default (`onLimit: 'return'`), returns collected results even when incomplete.
+   * With `onLimit: 'throw'`, throws PaginationLimitError with partial results and a reason for either incomplete stop.
+   * Use listAllWithStatus to inspect truncation, stopReason, and the number of requests.
+   */
+  async listAll(accountId, params) {
+    const result = await this.listAllWithStatus(accountId, params);
+    if (result.truncated && params?.onLimit === "throw") {
+      const reason = result.stopReason === "no-progress" ? "no-progress" : "limit";
+      const message = reason === "limit" ? `listAll stopped at the ${MAX_PAGES}-request pagination limit; more dub points may exist ` : "listAll stopped because a later full page returned no new dub points (the server may be ignoring page); results may be incomplete ";
+      throw new PaginationLimitError(
+        message + `(${result.dubPoints.length} collected). Use listAllWithStatus or narrow with user.`,
+        result.dubPoints,
+        reason
+      );
+    }
+    return result.dubPoints;
+  }
+  /**
+   * Fetch deduped dub points as in listAll, reporting requests and stopReason.
+   * A short/empty page is 'complete'; the 50-request cap is 'limit'; a full page past page=1
+   * with no new ids is 'no-progress'. Both 'limit' and 'no-progress' set truncated to true.
+   * A repeated page=1 is skipped for compatibility with 1-based paging and does not stop pagination.
+   */
+  async listAllWithStatus(accountId, params) {
+    const seen = /* @__PURE__ */ new Set();
+    const all = [];
+    let requests = 0;
+    for (let request = 0; request < MAX_PAGES; request++) {
+      const page = await this.list(accountId, {
+        user: params?.user,
+        count: MAX_COUNT,
+        page: request === 0 ? void 0 : request
+      });
+      requests++;
+      let added = 0;
+      for (const dp of page) {
+        if (seen.has(dp.id)) continue;
+        seen.add(dp.id);
+        all.push(dp);
+        added++;
+      }
+      if (page.length < MAX_COUNT) {
+        return { dubPoints: all, truncated: false, stopReason: "complete", requests };
+      }
+      if (added === 0 && request > 1) {
+        return { dubPoints: all, truncated: true, stopReason: "no-progress", requests };
+      }
+    }
+    return { dubPoints: all, truncated: true, stopReason: "limit", requests };
   }
   async create(accountId, data) {
     return this.http.request(`/accounts/${encodeURIComponent(accountId)}/dub_points`, {
@@ -387,7 +466,6 @@ var GroupsResource = class {
   constructor(http) {
     this.http = http;
   }
-  http;
   async get(groupId) {
     return this.http.request(`/groups/${encodeURIComponent(groupId)}`);
   }
@@ -416,7 +494,6 @@ var NotificationsResource = class {
   constructor(http) {
     this.http = http;
   }
-  http;
   async list(accountId) {
     const body = await this.http.request(`/accounts/${encodeURIComponent(accountId)}/notifications`);
     return unwrapList(body, "notifications", "data");
@@ -461,7 +538,6 @@ var ProfileResource = class {
   constructor(http) {
     this.http = http;
   }
-  http;
   /** The authenticated user/application's own profile. */
   async get() {
     return this.http.request("/profile");
@@ -469,16 +545,92 @@ var ProfileResource = class {
 };
 
 // src/resources/recordings.ts
+var CONTENT_DISPOSITION_RE = /^(inline|attachment|attachment;filename=[^;\r\n"\\/]+\.mp3)$/;
+function checkCount(name, value) {
+  if (!Number.isInteger(value) || value < 1 || value > 100) {
+    throw new RangeError(`recordings.list: \`${name}\` must be an integer between 1 and 100 (got ${String(value)})`);
+  }
+}
+function toQuery(params) {
+  if (!params) return void 0;
+  const { count, page, before_id, after_id, query, dub_point, team, limit, offset } = params;
+  if (offset !== void 0) {
+    throw new Error(
+      "recordings.list: `offset` is not supported. Dubber has no offset paging and silently ignores it; it pages with a `before_id` cursor (id of the last recording of the previous page). Use `before_id`, or `client.recordings.iterate(accountId)` to walk all recordings."
+    );
+  }
+  if (limit !== void 0 && count !== void 0 && limit !== count) {
+    throw new Error("recordings.list: pass either `count` or the deprecated `limit`, not both with different values");
+  }
+  const effectiveCount = count ?? limit;
+  if (effectiveCount !== void 0) checkCount(count !== void 0 ? "count" : "limit", effectiveCount);
+  if (page !== void 0 && (!Number.isInteger(page) || page < 0)) {
+    throw new RangeError(`recordings.list: \`page\` must be a non-negative integer (got ${String(page)})`);
+  }
+  if (page !== void 0 && (before_id !== void 0 || after_id !== void 0)) {
+    throw new Error("recordings.list: `page` cannot be combined with `before_id`/`after_id`");
+  }
+  if (dub_point !== void 0 && team !== void 0) {
+    throw new Error("recordings.list: `dub_point` and `team` cannot be used together");
+  }
+  const out = {};
+  if (effectiveCount !== void 0) out.count = effectiveCount;
+  if (page !== void 0) out.page = page;
+  if (before_id !== void 0) out.before_id = before_id;
+  if (after_id !== void 0) out.after_id = after_id;
+  if (query !== void 0) out.query = query;
+  if (dub_point !== void 0) out.dub_point = dub_point;
+  if (team !== void 0) out.team = team;
+  return out;
+}
 var RecordingsResource = class {
   constructor(http) {
     this.http = http;
   }
-  http;
+  /**
+   * List an account's recordings, newest first. Dubber returns 20 by default;
+   * use `count` (max 100) and `before_id` to page, or {@link iterate} to walk all of them.
+   */
   async list(accountId, params) {
     const body = await this.http.request(`/accounts/${encodeURIComponent(accountId)}/recordings`, {
-      params
+      params: toQuery(params)
     });
     return unwrapList(body, "recordings", "data");
+  }
+  /**
+   * Walk an account's recordings newest-first, yielding each one. Pages with
+   * `count` (default 100) and `before_id` = id of the last recording of the
+   * previous page, until a page is empty or shorter than `count`. Throws if a full page
+   * does not advance the cursor (missing/empty last id, or same as the cursor). Dubber has
+   * no date filter, so none is applied here; stop iterating when you have enough.
+   */
+  async *iterate(accountId, params = {}) {
+    const { count = 100, before_id, query, dub_point, team } = params;
+    let cursor = before_id;
+    for (; ; ) {
+      const page = await this.list(accountId, {
+        count,
+        before_id: cursor,
+        query,
+        dub_point,
+        team
+      });
+      if (page.length === 0) return;
+      const full = page.length >= count;
+      let next;
+      if (full) {
+        const last = page[page.length - 1].id;
+        next = last === void 0 || last === null ? "" : String(last);
+        if (next === "" || next === cursor) {
+          throw new Error(
+            `recordings.iterate: received a full page of ${page.length} but its last recording id is ${next === "" ? "missing or empty" : `unchanged from the cursor (${next})`}, so the cursor did not advance and paging cannot continue safely`
+          );
+        }
+      }
+      for (const recording of page) yield recording;
+      if (!full) return;
+      cursor = next;
+    }
   }
   /** Single-shot recording upload/creation. */
   async create(accountId, data) {
@@ -487,8 +639,21 @@ var RecordingsResource = class {
       body: data
     });
   }
-  async get(recordingId) {
-    return this.http.request(`/recordings/${encodeURIComponent(recordingId)}`);
+  /**
+   * Fetch recording details. With `listener` the response also carries
+   * `recording_url`, a short-lived pre-signed S3 URL (a secret: don't log it).
+   */
+  async get(recordingId, params) {
+    const disposition = params?.content_disposition ?? params?.contentDisposition;
+    if (disposition !== void 0 && !CONTENT_DISPOSITION_RE.test(disposition)) {
+      throw new ValidationError(
+        'content_disposition must be "inline", "attachment", or "attachment;filename=<name>.mp3"',
+        0,
+        void 0
+      );
+    }
+    const query = { listener: params?.listener, content_disposition: disposition };
+    return this.http.request(`/recordings/${encodeURIComponent(recordingId)}`, { params: query });
   }
   async getWaveform(recordingId) {
     return this.http.request(`/recordings/${encodeURIComponent(recordingId)}/waveform`);
@@ -543,7 +708,6 @@ var UsersResource = class {
   constructor(http) {
     this.http = http;
   }
-  http;
   async list(accountId) {
     const body = await this.http.request(`/accounts/${encodeURIComponent(accountId)}/users`);
     return unwrapList(body, "users", "data");
@@ -672,6 +836,7 @@ var DubberClient = class {
   HttpClient,
   NotFoundError,
   NotificationsResource,
+  PaginationLimitError,
   ProfileResource,
   RateLimitError,
   RecordingsResource,
