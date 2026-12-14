@@ -180,10 +180,30 @@ interface Recording {
     created_at?: string;
     tags?: string[];
     metadata?: Record<string, unknown>;
+    self?: string;
+    to?: string;
+    from?: string;
+    call_type?: string;
+    channel?: string;
+    status?: string;
+    /** RFC 2822, e.g. "Sun, 28 Jul 2013 12:42:10 +1000". */
+    start_time?: string;
+    end_time?: string;
+    date_created?: string;
+    date_updated?: string;
+    /**
+     * Pre-signed, short-lived S3 URL. Only present when `recordings.get` was
+     * called with a `listener`. Treat as a secret; never log it.
+     */
+    recording_url?: string;
     [key: string]: unknown;
 }
 interface Waveform {
     recording_id?: string;
+    self?: string;
+    recording?: string;
+    /** Pre-signed S3 URL (short expiry). Treat as a secret; never log it. */
+    waveform_url?: string;
     [key: string]: unknown;
 }
 interface UploadTarget {
@@ -216,6 +236,18 @@ interface DubPoint {
     id: string;
     name?: string;
     account_id?: string;
+    self?: string;
+    /** e.g. "API" | "Recorder" */
+    type?: string;
+    label?: string;
+    /** URL of the owning user (`.../users/<USER_ID>`), not a bare id. */
+    user?: string;
+    status?: string;
+    product?: string;
+    external_type?: string;
+    external_identifier?: string;
+    date_created?: string;
+    date_updated?: string;
     [key: string]: unknown;
 }
 /** Some Dubber list endpoints may wrap results (`{data: [...]}` / `{items: [...]}`); others return a bare array. */
@@ -236,11 +268,64 @@ declare class AccountsResource {
     update(accountId: string, data: Record<string, unknown>): Promise<Account>;
 }
 
+interface ListDubPointsParams {
+    /** Only this user's dub points (Dubber user id, not a URL). */
+    user?: string;
+    /** Page size, 1..100 (Dubber default 20). */
+    count?: number;
+    /** Page number, a non-negative integer. Dubber does not document whether pages are 0- or 1-based. */
+    page?: number;
+}
+/** Collected dub points and the reason pagination stopped. */
+interface ListAllDubPointsResult {
+    /** Deduplicated Dub.Points collected before pagination stopped. */
+    dubPoints: DubPoint[];
+    /** True when results may be incomplete: the request cap or a later full page with no new ids. */
+    truncated: boolean;
+    /** 'complete': short/empty page; 'limit': request cap; 'no-progress': later full page with no new ids. */
+    stopReason: 'complete' | 'limit' | 'no-progress';
+    /** Number of list requests made. */
+    requests: number;
+}
 /** Dub.Point: connects an external telecom system (e.g. BroadWorks) to Dubber recording. */
 declare class DubPointsResource {
     private readonly http;
     constructor(http: HttpClient);
-    list(accountId: string): Promise<DubPoint[]>;
+    /**
+     * Fetch one page of dub points for an account, optionally filtered by `user` (Dubber user id).
+     * `count` is 1..100 (Dubber default 20); `page` is a non-negative integer with an undocumented base.
+     * Throws ValidationError for invalid count/page before any request.
+     * Use listAll or listAllWithStatus to fetch every page.
+     */
+    list(accountId: string, params?: ListDubPointsParams): Promise<DubPoint[]>;
+    /**
+     * Fetch every dub point (optionally for one user), count=100 per request.
+     *
+     * UNCERTAINTY: Dubber documents a `page` param for this endpoint but not
+     * whether it is 0- or 1-based. So the first request omits `page` (Dubber's
+     * default first page), then we request page=1, 2, 3, ...: if pages are
+     * 1-based, page=1 repeats the first page (all ids already seen, skipped by
+     * dedupe); if 0-based, page=1 is the genuine second page. Either way page=2
+     * onward is correct. Stops on a short/empty page, or a page past page=1
+     * yielding no new ids (guards against a server ignoring `page`), with a hard
+     * cap of {@link MAX_PAGES} requests. Results are deduped by id.
+     * By default (`onLimit: 'return'`), returns collected results even when incomplete.
+     * With `onLimit: 'throw'`, throws PaginationLimitError with partial results and a reason for either incomplete stop.
+     * Use listAllWithStatus to inspect truncation, stopReason, and the number of requests.
+     */
+    listAll(accountId: string, params?: {
+        user?: string;
+        onLimit?: 'return' | 'throw';
+    }): Promise<DubPoint[]>;
+    /**
+     * Fetch deduped dub points as in listAll, reporting requests and stopReason.
+     * A short/empty page is 'complete'; the 50-request cap is 'limit'; a full page past page=1
+     * with no new ids is 'no-progress'. Both 'limit' and 'no-progress' set truncated to true.
+     * A repeated page=1 is skipped for compatibility with 1-based paging and does not stop pagination.
+     */
+    listAllWithStatus(accountId: string, params?: {
+        user?: string;
+    }): Promise<ListAllDubPointsResult>;
     create(accountId: string, data: Record<string, unknown>): Promise<DubPoint>;
     get(dubPointId: string): Promise<DubPoint>;
     /** Look up a Dub.Point by external-system identifiers (e.g. a BroadWorks user id). */
@@ -286,6 +371,45 @@ declare class ProfileResource {
     get(): Promise<Profile>;
 }
 
+interface GetRecordingParams {
+    /** Email of a Dubber user with access to the recording; makes Dubber return a pre-signed `recording_url`. */
+    listener?: string;
+    /** `inline`, `attachment`, or `attachment;filename=<name>.mp3`. */
+    content_disposition?: string;
+    /** camelCase alias of `content_disposition`; the wire name is always sent. */
+    contentDisposition?: string;
+}
+/** Query params for `GET /accounts/:id/recordings`, using Dubber's wire names. */
+interface ListRecordingsParams {
+    /** Page size, integer 1–100 (Dubber default 20). */
+    count?: number;
+    /** Page number (Dubber allows at most 5 pages / 500 recordings). Cannot be combined with `before_id`/`after_id`. */
+    page?: number;
+    /** Cursor: return recordings older than this recording id. */
+    before_id?: string;
+    /** Return recordings newer than this recording id. */
+    after_id?: string;
+    /** Search string (semantics defined by Dubber). */
+    query?: string;
+    /** Only recordings for this dub point. Cannot be combined with `team`. */
+    dub_point?: string;
+    /** Only recordings for dub points in this team. Cannot be combined with `dub_point`. */
+    team?: string;
+    /** @deprecated Use `count`. Mapped to `count` (must be 1–100). */
+    limit?: number;
+    /** @deprecated Unsupported: Dubber has no offset. Passing it throws; use `before_id` or `iterate()`. */
+    offset?: number;
+}
+/** Params for {@link RecordingsResource.iterate}. */
+interface IterateRecordingsParams {
+    /** Page size per request, integer 1–100 (default 100). */
+    count?: number;
+    /** Start after this recording id (older than it). */
+    before_id?: string;
+    query?: string;
+    dub_point?: string;
+    team?: string;
+}
 /**
  * Call recordings: single-shot upload, retrieval, metadata/tags, waveform,
  * and the multipart large-file variant (initiate → get upload target →
@@ -294,13 +418,26 @@ declare class ProfileResource {
 declare class RecordingsResource {
     private readonly http;
     constructor(http: HttpClient);
-    list(accountId: string, params?: {
-        limit?: number;
-        offset?: number;
-    }): Promise<Recording[]>;
+    /**
+     * List an account's recordings, newest first. Dubber returns 20 by default;
+     * use `count` (max 100) and `before_id` to page, or {@link iterate} to walk all of them.
+     */
+    list(accountId: string, params?: ListRecordingsParams): Promise<Recording[]>;
+    /**
+     * Walk an account's recordings newest-first, yielding each one. Pages with
+     * `count` (default 100) and `before_id` = id of the last recording of the
+     * previous page, until a page is empty or shorter than `count`. Throws if a full page
+     * does not advance the cursor (missing/empty last id, or same as the cursor). Dubber has
+     * no date filter, so none is applied here; stop iterating when you have enough.
+     */
+    iterate(accountId: string, params?: IterateRecordingsParams): AsyncGenerator<Recording, void, undefined>;
     /** Single-shot recording upload/creation. */
     create(accountId: string, data: Record<string, unknown>): Promise<Recording>;
-    get(recordingId: string): Promise<Recording>;
+    /**
+     * Fetch recording details. With `listener` the response also carries
+     * `recording_url`, a short-lived pre-signed S3 URL (a secret: don't log it).
+     */
+    get(recordingId: string, params?: GetRecordingParams): Promise<Recording>;
     getWaveform(recordingId: string): Promise<Waveform>;
     /** Fetch the recorded audio itself as binary (content-type/filename from response headers). */
     download(recordingId: string): Promise<BinaryResponse>;
@@ -377,6 +514,12 @@ declare class DubberError extends Error {
     response: unknown;
     constructor(message: string, statusCode: number, response: unknown);
 }
+/** Pagination stopped with possibly incomplete results; partial contains the results collected so far. */
+declare class PaginationLimitError extends DubberError {
+    partial: DubPoint[];
+    readonly reason: 'limit' | 'no-progress';
+    constructor(message: string, partial: DubPoint[], reason: 'limit' | 'no-progress');
+}
 /** 401, or a token-endpoint rejection. */
 declare class AuthenticationError extends DubberError {
 }
@@ -404,4 +547,4 @@ declare class ServerError extends DubberError {
 /** Map a non-2xx Dubber response to the matching {@link DubberError} subclass. */
 declare function parseDubberError(status: number, body: unknown, headers?: Headers): DubberError;
 
-export { API_HOST, type Account, AccountsResource, type AuthProvider, AuthenticationError, type BinaryResponse, ConflictError, type ConnectionTestResult, DEFAULT_REGION, type DubPoint, DubPointsResource, DubberClient, type DubberConfig, DubberError, type DubberToken, DubberTokenProvider, type DubberTokenProviderOptions, type DubberUser, ForbiddenError, type Group, GroupsResource, HttpClient, type HttpClientConfig, NotFoundError, type Notification, NotificationsResource, type Profile, ProfileResource, RateLimitError, type Recording, RecordingsResource, type RequestOptions, ServerError, TOKEN_PATH, TokenCache, type UploadTarget, UsersResource, ValidationError, type Waveform, baseUrlForRegion, defaultTokenCache, parseDubberError, unwrapList };
+export { API_HOST, type Account, AccountsResource, type AuthProvider, AuthenticationError, type BinaryResponse, ConflictError, type ConnectionTestResult, DEFAULT_REGION, type DubPoint, DubPointsResource, DubberClient, type DubberConfig, DubberError, type DubberToken, DubberTokenProvider, type DubberTokenProviderOptions, type DubberUser, ForbiddenError, type GetRecordingParams, type Group, GroupsResource, HttpClient, type HttpClientConfig, type IterateRecordingsParams, type ListAllDubPointsResult, type ListDubPointsParams, type ListRecordingsParams, NotFoundError, type Notification, NotificationsResource, PaginationLimitError, type Profile, ProfileResource, RateLimitError, type Recording, RecordingsResource, type RequestOptions, ServerError, TOKEN_PATH, TokenCache, type UploadTarget, UsersResource, ValidationError, type Waveform, baseUrlForRegion, defaultTokenCache, parseDubberError, unwrapList };
